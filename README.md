@@ -6,7 +6,7 @@ It writes a standard `.dump` file that `neo4j-admin database load` reads. Design
 
 ## Install
 
-1. Copy `neo4j-hot-backup-5.26.27.0.jar` into `/plugins`.
+1. Copy `neo4j-hot-backup-5.26.33.jar` into `/plugins`.
 2. Set `server.backup.directory` in `neo4j.conf`, or `NEO4J_server_backup_directory` in Docker.
    Default: `backups` under the Neo4j home (`/var/lib/neo4j/backups` in Docker). The directory
    must exist and be writable by Neo4j.
@@ -111,13 +111,13 @@ Transactions closed after the log position was read are not in the backup.
 
 ```
 ./mvnw test                  # unit tests and the embedded integration test
-bash smoke/smoke-test.sh     # Docker: dozerdb 5.26.27.0, backup under load, load, start, count, check
+bash smoke/smoke-test.sh     # Docker: dozerdb 5.26.33-1.2.1, backup under load, load, start, count, check
 ```
 
-The smoke test needs Docker and the `graphstack/dozerdb:5.26.27.0` image. It publishes no ports
+The smoke test needs Docker and the `graphstack/dozerdb:5.26.33-1.2.1` image. It publishes no ports
 and removes only the `nhb-*` containers it started.
 
 ## Versioning
 
-The jar version is `5.26.27.0`, matching DozerDB. The plugin uses internal kernel APIs, so rebuild
+The jar version is `5.26.33`, the Neo4j version DozerDB `5.26.33-1.2.1` is built on. The plugin uses internal kernel APIs, so rebuild
 and rerun the tests for every Neo4j minor version.
