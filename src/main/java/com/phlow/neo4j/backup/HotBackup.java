@@ -8,8 +8,6 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -18,19 +16,8 @@ import org.neo4j.common.DependencyResolver;
 import org.neo4j.graphdb.Resource;
 import org.neo4j.graphdb.ResourceIterator;
 import org.neo4j.io.layout.DatabaseLayout;
-import org.neo4j.kernel.database.Database;
-import org.neo4j.kernel.impl.transaction.log.LogPosition;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.CheckPointer;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.SimpleTriggerInfo;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.StoreCopyCheckPointMutex;
-import org.neo4j.kernel.impl.transaction.log.files.LogFile;
-import org.neo4j.kernel.impl.transaction.log.files.LogFiles;
-import org.neo4j.kernel.impl.transaction.log.files.checkpoint.CheckpointFile;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.logging.InternalLog;
-import org.neo4j.storageengine.api.ClosedTransactionMetadata;
-import org.neo4j.storageengine.api.StoreFileMetadata;
-import org.neo4j.storageengine.api.TransactionIdStore;
 
 /** Consistent online backup of one started database into a Dumper-compatible .dump file. */
 public final class HotBackup {
@@ -104,11 +91,8 @@ public final class HotBackup {
 
         // 2. Resolve kernel components of the target database.
         DependencyResolver deps = target.getDependencyResolver();
-        Database database = deps.resolveDependency(Database.class);
-        CheckPointer checkPointer = deps.resolveDependency(CheckPointer.class);
+        KernelAccess kernel = KernelAccess.resolve(deps);
         DatabaseLayout layout = deps.resolveDependency(DatabaseLayout.class);
-        TransactionIdStore txIdStore = deps.resolveDependency(TransactionIdStore.class);
-        LogFiles logFiles = deps.resolveDependency(LogFiles.class);
         Path dbDir = layout.databaseDirectory();
         Path txDir = layout.getTransactionLogsDirectory();
         String name = layout.getDatabaseName();
@@ -126,21 +110,18 @@ public final class HotBackup {
         boolean archiveCreated = output.ownsFile();
 
         // 4. Checkpoint under the store-copy mutex; checkpoints stay blocked until the lock is closed.
-        StoreCopyCheckPointMutex mutex = database.getStoreCopyCheckPointMutex();
         long[] appendIndex = new long[1];
-        LogPosition bound;
+        LogBound bound;
         long bytes;
-        try (Resource lock = mutex.storeCopy(
-                () -> appendIndex[0] = checkPointer.tryCheckPoint(new SimpleTriggerInfo("hot backup")))) {
+        try (Resource lock = kernel.checkpointUnderStoreCopyLock("hot backup", i -> appendIndex[0] = i)) {
             log.info("Hot backup of '%s': checkpoint done at append index %d", name, appendIndex[0]);
 
             // The kernel's listing, not a directory walk: Lucene deletes segment files at any time, and
             // keeping the iterator open pins its snapshots until the last store file is written.
-            try (ResourceIterator<StoreFileMetadata> listing =
-                    database.getStoreFileListing().builder().excludeLogFiles().build()) {
+            try (ResourceIterator<Path> listing = kernel.storeFiles()) {
                 List<Path> storeFiles = new ArrayList<>();
                 while (listing.hasNext()) {
-                    Path p = listing.next().path();
+                    Path p = listing.next();
                     if (!p.startsWith(dbDir)) {
                         throw new IOException("Store file " + p + " is outside the database directory " + dbDir);
                     }
@@ -154,11 +135,11 @@ public final class HotBackup {
                     expectedFiles++;
                     expectedBytes += Files.size(f);
                 }
-                for (Path f : checkpointFiles(logFiles)) {
+                for (Path f : kernel.checkpointFiles()) {
                     expectedFiles++;
                     expectedBytes += Files.size(f);
                 }
-                for (Path f : transactionLogFiles(logFiles.getLogFile())) {
+                for (Path f : kernel.transactionLogFiles()) {
                     expectedFiles++;
                     expectedBytes += Files.size(f);
                 }
@@ -173,13 +154,11 @@ public final class HotBackup {
 
                     // Only now bound the logs: every page in the copied store belongs to a transaction
                     // committed by now, and the closed position covers all of them.
-                    ClosedTransactionMetadata lastClosed = awaitClosed(txIdStore);
-                    bound = lastClosed.logPosition();
-                    writeTransactionLogs(writer, txDir, logFiles, bound);
+                    bound = awaitClosed(kernel);
+                    writeTransactionLogs(writer, txDir, kernel, bound);
                     log.info("Hot backup of '%s': transaction logs written up to version %d offset %d "
                                     + "(last closed tx %d)",
-                            name, bound.getLogVersion(), bound.getByteOffset(),
-                            lastClosed.transactionId().id());
+                            name, bound.version(), bound.offset(), bound.transactionId());
                     log.info("Hot backup of '%s': transaction logs written, %d files, %d bytes",
                             name, writer.filesWritten() - storeCount, writer.bytesWritten() - storeBytes);
                 }
@@ -203,7 +182,7 @@ public final class HotBackup {
 
         long millis = (System.nanoTime() - started) / 1_000_000;
         log.info("Hot backup of '%s' finished in %d ms, %s (%d bytes)", name, millis, archive, bytes);
-        return new Result(name, archive, bytes, millis, appendIndex[0], bound.getLogVersion(), bound.getByteOffset());
+        return new Result(name, archive, bytes, millis, appendIndex[0], bound.version(), bound.offset());
     }
 
     /** "./" once, then each parent directory between dbDir and the file (outermost first, once), then the file. */
@@ -227,37 +206,36 @@ public final class HotBackup {
     }
 
     /** Checkpoint files whole, then transaction logs up to the bound: whole below its version, exactly
-     *  getByteOffset() bytes of its version, nothing above. */
-    private static void writeTransactionLogs(DumpArchiveWriter writer, Path txDir, LogFiles logFiles, LogPosition bound)
+     *  offset() bytes of its version, nothing above. */
+    private static void writeTransactionLogs(DumpArchiveWriter writer, Path txDir, KernelAccess kernel, LogBound bound)
             throws IOException {
-        for (Path f : checkpointFiles(logFiles)) {
+        for (Path f : kernel.checkpointFiles()) {
             writer.addFile(txDir, f);
         }
-        LogFile logFile = logFiles.getLogFile();
         boolean boundWritten = false;
-        for (Path f : transactionLogFiles(logFile)) {
-            long version = logFile.getLogVersion(f);
-            if (version < bound.getLogVersion()) {
+        for (Path f : kernel.transactionLogFiles()) {
+            long version = kernel.transactionLogVersion(f);
+            if (version < bound.version()) {
                 writer.addFile(txDir, f);
-            } else if (version == bound.getLogVersion()) {
-                writer.addFile(txDir, f, bound.getByteOffset());
+            } else if (version == bound.version()) {
+                writer.addFile(txDir, f, bound.offset());
                 boundWritten = true;
             }
         }
         if (!boundWritten) {
-            throw new IOException("Transaction log version " + bound.getLogVersion()
+            throw new IOException("Transaction log version " + bound.version()
                     + " holding the last closed transaction is not among the log files in " + txDir);
         }
     }
 
     /** Waits until every transaction committed so far is closed, then returns the last closed one. */
-    private static ClosedTransactionMetadata awaitClosed(TransactionIdStore txIdStore) throws IOException {
-        long committed = txIdStore.getLastCommittedTransactionId();
+    private static LogBound awaitClosed(KernelAccess kernel) throws IOException {
+        long committed = kernel.lastCommittedTransactionId();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLOSE_WAIT_MILLIS);
-        while (txIdStore.getLastClosedTransactionId() < committed) {
+        while (kernel.lastClosedTransactionId() < committed) {
             if (System.nanoTime() > deadline) {
                 throw new IOException("Timed out after " + CLOSE_WAIT_MILLIS + " ms waiting for transaction "
-                        + committed + " to close; last closed is " + txIdStore.getLastClosedTransactionId());
+                        + committed + " to close; last closed is " + kernel.lastClosedTransactionId());
             }
             try {
                 Thread.sleep(CLOSE_POLL_MILLIS);
@@ -266,19 +244,6 @@ public final class HotBackup {
                 throw new IOException("Interrupted waiting for transaction " + committed + " to close", e);
             }
         }
-        return txIdStore.getLastClosedTransaction();
-    }
-
-    private static List<Path> checkpointFiles(LogFiles logFiles) throws IOException {
-        CheckpointFile checkpointFile = logFiles.getCheckpointFile();
-        return Arrays.stream(checkpointFile.getDetachedCheckpointFiles())
-                .sorted(Comparator.comparingLong(checkpointFile::getDetachedCheckpointLogFileVersion))
-                .toList();
-    }
-
-    private static List<Path> transactionLogFiles(LogFile logFile) throws IOException {
-        return Arrays.stream(logFile.getMatchedFiles())
-                .sorted(Comparator.comparingLong(logFile::getLogVersion))
-                .toList();
+        return kernel.lastClosedTransaction();
     }
 }

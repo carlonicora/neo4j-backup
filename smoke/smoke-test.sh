@@ -5,7 +5,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-IMAGE=graphstack/dozerdb:5.26.33-1.2.1
+IMAGE=${IMAGE:-graphstack/dozerdb:5.26.33-1.2.1}
+PROFILE=${PROFILE:-neo4j-5.26}
 RUN=smoke-$$
 SRC=nhb-src-$RUN
 RESTORED_C=nhb-restored-$RUN
@@ -51,8 +52,8 @@ wait_ready() { # wait_ready <container>
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "== build"
-./mvnw -q package -DskipTests
-JAR=target/neo4j-hot-backup-5.26.33.jar
+./mvnw -q -P"$PROFILE" package -DskipTests
+JAR=target/neo4j-hot-backup-$(./mvnw -q -P"$PROFILE" help:evaluate -Dexpression=neo4j.version -DforceStdout).jar
 [ -f "$JAR" ] || fail "$JAR not built"
 
 echo "== start $SRC"

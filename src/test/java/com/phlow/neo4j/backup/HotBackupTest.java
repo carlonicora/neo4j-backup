@@ -33,15 +33,12 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.neo4j.dbms.api.DatabaseManagementService;
 import org.neo4j.dbms.api.DatabaseManagementServiceBuilder;
-import org.neo4j.dbms.archive.DumpFormatSelector;
 import org.neo4j.dbms.archive.Loader;
 import org.neo4j.graphdb.GraphDatabaseService;
 import org.neo4j.io.fs.DefaultFileSystemAbstraction;
 import org.neo4j.io.layout.DatabaseLayout;
 import org.neo4j.io.layout.Neo4jLayout;
 import org.neo4j.kernel.api.procedure.GlobalProcedures;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.CheckPointer;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.SimpleTriggerInfo;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.logging.NullLog;
 
@@ -210,7 +207,7 @@ class HotBackupTest {
         String prefix = "neostore.transaction.db.";
         long highestVersion = -1;
         long highestSize = -1;
-        try (InputStream in = DumpFormatSelector.decompress(() -> Files.newInputStream(r.path()))) {
+        try (InputStream in = TestKernel.decompress(r.path())) {
             // Skip the Dumper metadata header: int format, long files, long bytes.
             new DataInputStream(in).skipNBytes(Integer.BYTES + 2L * Long.BYTES);
             TarArchiveInputStream tar = new TarArchiveInputStream(in);
@@ -362,8 +359,7 @@ class HotBackupTest {
 
         // Checkpoints and backups on the same database still work.
         api.executeTransactionally("CREATE (:T {i: 1})");
-        api.getDependencyResolver().resolveDependency(CheckPointer.class)
-                .forceCheckPoint(new SimpleTriggerInfo("test"));
+        TestKernel.forceCheckPoint(api, "test");
         List<Map<String, Object>> rows = api.executeTransactionally(
                 "CALL backup.database($n)", Map.of("n", "neo4j"), r -> r.stream().toList());
         assertThat(rows.get(0).get("status")).isEqualTo("ok");

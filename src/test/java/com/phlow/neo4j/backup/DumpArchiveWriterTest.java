@@ -14,7 +14,6 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.neo4j.dbms.archive.DumpFormatSelector;
 import org.neo4j.dbms.archive.Loader;
 import org.neo4j.dbms.archive.StandardCompressionFormat;
 import org.neo4j.io.fs.DefaultFileSystemAbstraction;
@@ -171,7 +170,7 @@ class DumpArchiveWriterTest {
         try (DumpArchiveWriter writer = new DumpArchiveWriter(archive, 0, 0)) {
             writer.addDirectoryTree(db, p -> false);
         }
-        try (InputStream stream = DumpFormatSelector.decompress(() -> Files.newInputStream(archive))) {
+        try (InputStream stream = TestKernel.decompress(archive)) {
             assertThat(StandardCompressionFormat.ZSTD.isFormat(stream)).isTrue();
         }
     }

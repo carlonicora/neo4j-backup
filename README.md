@@ -1,24 +1,28 @@
 # neo4j-hot-backup
 
-A Neo4j Community / DozerDB 5.26 plugin that backs up a running database without stopping it.
-It writes a standard `.dump` file that `neo4j-admin database load` reads. Design:
+A Neo4j Community / DozerDB plugin that backs up a running database without stopping it, and
+restores one database without stopping the server. It writes a standard `.dump` file that
+`neo4j-admin database load` reads. Built for Neo4j 5.26.33 and 2026.10.2. Design:
 [docs/superpowers/specs/2026-10-04-hot-backup-plugin-design.md](docs/superpowers/specs/2026-10-04-hot-backup-plugin-design.md).
 
 ## Install
 
-1. Copy `neo4j-hot-backup-5.26.33.jar` into `/plugins`.
+1. Copy the jar matching your Neo4j version into `/plugins`: `neo4j-hot-backup-5.26.33.jar` for
+   Neo4j 5.26.33 / DozerDB `5.26.33-1.2.1`, `neo4j-hot-backup-2026.10.2.jar` for Neo4j 2026.10.2 /
+   DozerDB `2026.10.2-1.2.1`.
 2. Set `server.backup.directory` in `neo4j.conf`, or `NEO4J_server_backup_directory` in Docker.
    Default: `backups` under the Neo4j home (`/var/lib/neo4j/backups` in Docker). The directory
    must exist and be writable by Neo4j.
-3. Allow the procedures to use kernel internals: add `backup.*` to
+3. Allow the procedures to use kernel internals: add `backup.*,restore.*` to
    `dbms.security.procedures.unrestricted` (Docker: `NEO4J_dbms_security_procedures_unrestricted`,
-   comma-separated with APOC's entries, e.g. `apoc.*,backup.*`). Without it Neo4j loads the jar but
-   reports the procedures as unavailable.
+   comma-separated with APOC's entries, e.g. `apoc.*,backup.*,restore.*`). Without it Neo4j loads the
+   jar but reports the procedures as unavailable.
 4. Restart Neo4j.
 
 ## Procedures
 
-All three are admin-only.
+All four are admin-only. The `backup.*` procedures run from a user database (e.g. `neo4j`);
+`restore.database` runs from `system`.
 
 ```
 CALL backup.database(name :: STRING)
@@ -28,6 +32,9 @@ CALL backup.databaseTo(name :: STRING, fileName :: STRING)
   YIELD database, path, bytes, millis, status
 
 CALL backup.all()
+  YIELD database, path, bytes, millis, status
+
+CALL restore.database(name :: STRING, fileName :: STRING)
   YIELD database, path, bytes, millis, status
 ```
 
@@ -74,6 +81,40 @@ the pipe is left in place.
 
 ## Restore
 
+### restore.database: one database, server keeps running
+
+```
+cypher-shell -u neo4j -d system "CALL restore.database('app', 'app-20261004-120000.dump')"
+```
+
+Replaces one database with a `.dump` from `server.backup.directory` while the server and every other
+database keep serving. Only the target database goes offline, for the time it takes to stop, swap
+its files and start again. It returns one `ok` row or throws.
+
+The live files are never deleted until the restored database is online:
+
+1. The dump is unpacked into a staging folder (`.hot-restore-<name>-<id>`, next to the databases
+   folder and next to the transaction-logs folder) while the database is still serving. A corrupt or
+   truncated dump fails here and the database is never stopped.
+2. The database is stopped, its folders are renamed into staging and the restored ones renamed into
+   place.
+3. The database is started; recovery replays the copied transaction log. Once it is online the old
+   folders and staging are deleted.
+4. If the swap or the start fails, the old folders are moved back and the database is started on
+   them again. If even that fails, the error names the folder where the old files were kept.
+
+Rules:
+
+- Call it from `system` (or any database other than the target). It refuses the target itself and
+  refuses `system`. Restore `system` with `neo4j-admin`, below.
+- `fileName` must be a plain file name inside `server.backup.directory`, as for `backup.databaseTo`.
+- It needs free disk space for a second copy of the database while the staging folder exists.
+- It uses `STOP DATABASE` / `START DATABASE`, which DozerDB provides. Plain Neo4j Community does not
+  support them, so there the restore fails at the stop step, before any live file is touched.
+- One restore per database at a time; a second call for the same database waits.
+
+### neo4j-admin database load: offline, or for system
+
 `neo4j-admin database load` looks for `<database>.dump` in `--from-path`, so rename or copy first:
 
 ```
@@ -110,14 +151,30 @@ Transactions closed after the log position was read are not in the backup.
 ## Build and test
 
 ```
-./mvnw test                  # unit tests and the embedded integration test
-bash smoke/smoke-test.sh     # Docker: dozerdb 5.26.33-1.2.1, backup under load, load, start, count, check
+./mvnw test                          # Neo4j 5.26.33 (Java 17 bytecode), the default
+./mvnw -Pneo4j-2026 test             # Neo4j 2026.10.2 (Java 21)
+./mvnw clean package -DskipTests     # target/neo4j-hot-backup-5.26.33.jar
+./mvnw -Pneo4j-2026 clean package -DskipTests   # target/neo4j-hot-backup-2026.10.2.jar
+
+bash smoke/smoke-test.sh             # Docker: dozerdb 5.26.33-1.2.1, backup under load, load, start, count, check
+IMAGE=graphstack/dozerdb:2026.10.2-1.2.1 PROFILE=neo4j-2026 bash smoke/smoke-test.sh
 ```
 
-The smoke test needs Docker and the `graphstack/dozerdb:5.26.33-1.2.1` image. It publishes no ports
+Building needs JDK 21 (it compiles the 5.26 jar for Java 17). Both profiles share `target/`, so run
+them one after the other. The smoke test needs Docker and the DozerDB image. It publishes no ports
 and removes only the `nhb-*` containers it started.
 
 ## Versioning
 
-The jar version is `5.26.33`, the Neo4j version DozerDB `5.26.33-1.2.1` is built on. The plugin uses internal kernel APIs, so rebuild
-and rerun the tests for every Neo4j minor version.
+The jar name carries the Neo4j version it is built against. The plugin uses internal kernel APIs, so
+rebuild and rerun the tests for every Neo4j minor version.
+
+Almost all the code is shared (`src/main/java`). The kernel calls that differ between versions
+(transaction logs, checkpoints, store file listing) sit in one class, `KernelAccess`, with one copy per
+version in `src/neo4j-5.26/` and `src/neo4j-2026/`; the matching test helper is `TestKernel`. A Maven
+profile per version picks the folder, the Neo4j version and the Java level. To add a version, add a
+profile and a folder with those two classes.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `restore.database` is based on work by [@fabiomarini](https://github.com/fabiomarini).
